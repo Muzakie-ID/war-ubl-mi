@@ -31,12 +31,13 @@ xiaomi-ubl apply                    # tunggu & tembak otomatis pada 00:00 CST (2
 
 Jalankan `apply` kapan saja sebelum 23:00 WIB; script menunggu sendiri. Alurnya:
 
+0. **Kalibrasi awal** (~40 detik saat script dijalankan): ukur jam server Xiaomi dan bandingkan dengan NTP, contoh: `Server clock is 18 ms AHEAD of NTP: server 00:00:00 happens at NTP time 23:59:59.982`. Perbandingan ini dicetak lagi saat rencana dikunci. Jaring default diarahkan ke 00:00 NTP; kalau server terbukti lebih cepat, coba `--clock server`.
 1. **Monitor** (mulai `--monitor 300` detik sebelum war): terus-menerus
    - *ping* ke server UBL lewat koneksi TLS yang sudah "hangat" (kondisi sama persis dengan saat shot), tiap 2 detik lalu tiap 1 detik di menit terakhir; dihitung median, tercepat, dan jitter;
    - *NTP* tiap ~45 detik ke beberapa server, dipakai sampel dengan delay terkecil;
    - *jam server Xiaomi* dari header HTTP `Date`. Resolusinya cuma 1 detik, jadi probe ditembakkan tepat di perkiraan pergantian detik server: tiap jawaban (detik lama / baru) memotong ketidakpastian jadi setengah (bisection) sampai presisi beberapa ms.
 2. **Kunci rencana** (6 detik sebelum war): dari data terakhir dihitung waktu kirim = 00:00 server − ping/2.
-3. **Jaring** (`--shots 4`): shot disebar dari sedikit sebelum 00:00 (`--before`) sampai sesudahnya (`--after`). Lebar jaring otomatis dari ketidakpastian (jitter ping + ketidakpastian jam): jaringan stabil → jaring rapat, jaringan goyang → jaring lebar. Lebih banyak di sisi sesudah 00:00, karena request yang tiba sebelum reset kuota terbuang.
+3. **Jaring**: default dari −120 ms sampai +40 ms sekitar 00:00, satu shot tiap ~20 ms (`--spacing`), jumlah shot otomatis (3–12; di VPS 4 core → 9 shot). Jaring condong ke **sebelum** 00:00 karena data war nyata: tiket didapat oleh request yang tiba ~50 ms sebelum 00:00 NTP, dan request yang tiba ~25 ms sesudahnya sudah "kuota habis". Kalau jaringan goyang, jaring melebar otomatis. Atur manual dengan `--before`, `--after`, `--shots`, `--spacing`.
 4. **Tembak**: tiap shot proses sendiri di core sendiri, koneksinya dibuka & dihangatkan 2,5 detik sebelumnya.
 5. **Log kalibrasi**: tiap run disimpan di `~/.config/xiaomi-ubl/war-log.jsonl` (rencana tiba, perkiraan tiba, `ts` server, hasil). Lihat dengan `xiaomi-ubl warlog`; dari beberapa malam bisa disimpulkan `--advance` yang paling pas.
 

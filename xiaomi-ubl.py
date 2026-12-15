@@ -618,7 +618,7 @@ class Clock:
             if left > 30:
                 time.sleep((left - 25) / 1000)
             elif left > 2:
-                time.sleep(0)
+                time.sleep(0.0003)  # not sleep(0): with real-time priority that would hog the core
             # last ~2 ms: busy-wait for precision
 
 
@@ -842,6 +842,40 @@ def _recheck_accounts(ready: list, sess: dict | None, cookie_mode: bool, force: 
     return out
 
 
+def compare_clocks(mon: "Monitor", clock: Clock) -> tuple[float, float] | None:
+    """Prints server clock vs NTP. Returns (server - true time, uncertainty) in ms."""
+    so = mon.server_offset_local()
+    if not so:
+        warn("Server clock: not enough data yet")
+        return None
+    diff, unc = so[0] - clock.offset, so[1]
+    has_ntp = mon.ntp_best() is not None
+    ref = "NTP" if has_ntp else "the local clock (NTP unreachable)"
+    short = "NTP" if has_ntp else "local"
+    if abs(diff) <= unc:
+        info(f"Server clock vs {ref}: {diff:+.0f} ms ±{unc:.0f} -> no measurable difference")
+    else:
+        word = "AHEAD" if diff > 0 else "BEHIND"
+        log("[Clock]", f"Server clock is {abs(diff):.0f} ms {word} of {ref} (±{unc:.0f}): server 00:00:00 "
+                       f"happens at {short} time {'23:59:59.%03d' % (1000 - diff) if diff > 0 else '00:00:00.%03d' % -diff}",
+            "yellow")
+    return diff, unc
+
+
+def calibrate_server_clock(mon: "Monitor", clock: Clock, seconds: int) -> None:
+    info(f"Measuring the Xiaomi server clock (HTTP Date) for ~{seconds} s...")
+    end = time.time() + seconds
+    while time.time() < end:
+        nxt = mon.next_probe_at(1.0)
+        while _local_ms() < nxt:
+            time.sleep(min(0.2, max((nxt - _local_ms()) / 1000, 0)))
+        mon.probe()
+    mon.close()
+    med, _, jit = mon.rtt_stats()
+    info(f"Ping {med:.0f} ms ±{jit:.1f} (one-way ~{med / 2:.0f} ms)")
+    compare_clocks(mon, clock)
+
+
 def cmd_apply(a) -> int:
     sess = None if a.cookie else get_session("apply", refresh=False)
     cookies = [bbs_cookie(None, c) for c in a.cookie] if a.cookie else [bbs_cookie(sess, None)]
@@ -894,6 +928,8 @@ def cmd_apply(a) -> int:
     info(f"War at {datetime.fromtimestamp(midnight / 1000, CST):%Y-%m-%d %H:%M:%S} CST = "
          f"{datetime.fromtimestamp(midnight / 1000).astimezone():%H:%M:%S %Z} local")
     cores = [] if a.no_pin else fast_cores()
+    if midnight - clock.now() > 120_000:
+        calibrate_server_clock(mon, clock, seconds=40)
 
     # ── 1. idle until the monitoring window ──
     _countdown(clock, midnight - a.monitor * 1000, "Monitoring starts in")
@@ -946,17 +982,23 @@ def cmd_apply(a) -> int:
     clock_unc = srv_true[1] if mode == "server" else (ntp[1] / 2 if ntp and mode == "ntp" else 50.0)
     one_way = med / 2
     unc = math.hypot(jit, clock_unc)
-    before = a.before if a.before is not None else max(15.0, 2 * unc)
-    after = a.after if a.after is not None else max(100.0, 50 + 4 * unc)
-    n = max(1, a.shots)
+    # Default net from real results: the ticket landed ~50 ms BEFORE NTP midnight and the quota
+    # was gone ~25 ms later, so the net leans early and shots sit ~--spacing ms apart.
+    before = a.before if a.before is not None else max(120.0, 60 + 3 * unc)
+    after = a.after if a.after is not None else max(40.0, 2 * unc)
+    n = a.shots if a.shots else min(12, max(3, round((before + after) / a.spacing) + 1))
+    n = max(1, n)
     arrivals = [0.0] if n == 1 else [-before + (before + after) * i / (n - 1) for i in range(n)]
     plan = [(target - one_way + arr + a.advance, ready[i % len(ready)], i + 1, arr)
             for i, arr in enumerate(arrivals)]
 
-    info(f"Clock: {mode}" + (f", server clock {srv_true[0]:+.0f} ms ±{srv_true[1]:.0f} vs true time"
-                             if srv_true else "") +
-         f"; ping {med:.0f} ms ±{jit:.1f} -> one-way {one_way:.0f} ms; uncertainty ±{unc:.0f} ms")
-    info(f"Net: {n} shots, arrivals from {-before:+.0f} to {after:+.0f} ms around server 00:00:00")
+    compare_clocks(mon, clock)
+    info(f"Clock used: {mode}; ping {med:.0f} ms ±{jit:.1f} -> one-way {one_way:.0f} ms; "
+         f"uncertainty ±{unc:.0f} ms")
+    if mode == "ntp" and srv_true and abs(srv_true[0]) > max(20, srv_true[1]):
+        info("Tip: the net is aimed at NTP midnight; to aim at the server clock use --clock server")
+    gap = (before + after) / (n - 1) if n > 1 else 0
+    info(f"Net: {n} shots, arrivals from {-before:+.0f} to {after:+.0f} ms, every {gap:.0f} ms")
     for when, _, idx, arr in plan:
         info(f"Shot {idx}: send {datetime.fromtimestamp(when / 1000, CST):%H:%M:%S}."
              f"{int(when % 1000):03d} CST -> arrives {arr:+.0f} ms"
@@ -1416,7 +1458,8 @@ def main() -> int:
                    help="raw Cookie header instead of saved login; repeat for several accounts")
     s.add_argument("--now", action="store_true", help="send one request right now")
     s.add_argument("--test", action="store_true", help="rehearsal: the war is 60 s from now")
-    s.add_argument("--shots", type=int, default=4, help="number of shots in the net (default 4)")
+    s.add_argument("--shots", type=int, help="number of shots (default: net width / --spacing, 3..12)")
+    s.add_argument("--spacing", type=float, default=20, help="target gap between shots in ms (default 20)")
     s.add_argument("--before", type=float, help="net starts N ms before server 00:00 (default auto)")
     s.add_argument("--after", type=float, help="net ends N ms after server 00:00 (default auto)")
     s.add_argument("--advance", type=float, default=0,
