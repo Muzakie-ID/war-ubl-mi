@@ -32,6 +32,20 @@ xiaomi-ubl apply                    # tunggu & tembak otomatis pada 00:00 CST (2
 Jalankan `apply` beberapa menit sebelum 23:00 WIB. Script sinkron NTP, mengukur latensi 20 detik sebelumnya, lalu mengirim `--shots` request yang tersebar ±`--window` ms di sekitar waktu tiba 00:00:00.
 Opsi: `--shots 3`, `--window 120`, `--advance -30` (geser lebih awal 30 ms), `--now` (kirim sekali sekarang), `--cookie "new_bbs_serviceToken=...;deviceId=..."` (bisa diulang untuk beberapa akun).
 
+**Core pekerja (dari war-ubl, dibuat lebih presisi):**
+
+| Fitur war-ubl | Di xiaomi-ubl |
+| :--- | :--- |
+| Bunshin (tiap Hero terisolasi) | Tiap shot berjalan di **proses** sendiri (`multiprocessing`), bukan thread — tidak berebut GIL saat spin-wait. |
+| Berserk (kunci ke big core) | Worker di-pin ke core dengan frekuensi tertinggi (`/sys/.../cpuinfo_max_freq`); CPU0 dibiarkan untuk sistem. `--no-pin` untuk mematikan. |
+| GC off saat spin-lock | `gc.disable()` di tiap worker selama menunggu & mengirim. |
+| TCP_NODELAY / TCP_QUICKACK / SO_PRIORITY | Sama, dipasang ulang setelah TLS handshake. |
+| Oracle / Chronobreak | Offset NTP + `perf_counter_ns` (monotonic, sama untuk semua proses). |
+| Volley | Shot disebar ±`--window` ms sekitar waktu kirim hasil ukur latensi. |
+| Wake-lock Termux | Di Linux: jalankan dengan `systemd-inhibit xiaomi-ubl apply` agar laptop tidak sleep. |
+
+Jika dijalankan dengan `sudo`, worker memakai prioritas real-time (`SCHED_FIFO`); tanpa root cukup `nice`. Hasil tiap shot menampilkan drift (ms) dan CPU yang dipakai.
+
 ### 2. Ikat akun di HP
 
 Setelah disetujui: di HP target, login akun yang sama → Developer options → **Mi Unlock status** → *Add account and device*. Jangan diulang selama masa tunggu, hitungannya bisa mulai dari nol.

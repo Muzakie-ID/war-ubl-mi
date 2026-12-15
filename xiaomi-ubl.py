@@ -27,6 +27,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import random
 import shutil
@@ -491,10 +492,84 @@ def _read_http(sock) -> dict:
         return {}
 
 
+_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", 12)
+
+
+def _tune_socket(sock) -> None:
+    """war-ubl TCP tuning: no Nagle, no delayed ACK, high socket priority."""
+    for level, opt, val in ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+                            (socket.IPPROTO_TCP, _TCP_QUICKACK, 1),
+                            (socket.SOL_SOCKET, getattr(socket, "SO_PRIORITY", 12), 6)):
+        try:
+            sock.setsockopt(level, opt, val)
+        except OSError:
+            pass
+
+
 def _tls_connect(ip: str):
     raw = socket.create_connection((ip, 443), timeout=10)
-    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    return ssl.create_default_context().wrap_socket(raw, server_hostname=API_HOST)
+    _tune_socket(raw)
+    s = ssl.create_default_context().wrap_socket(raw, server_hostname=API_HOST)
+    _tune_socket(s)  # QUICKACK is reset by the kernel, set it again after the handshake
+    return s
+
+
+def fast_cores() -> list[int]:
+    """CPUs with the highest max frequency (big / performance cores), like war-ubl's Berserk."""
+    allowed = sorted(os.sched_getaffinity(0))
+    freq = {}
+    for c in allowed:
+        try:
+            with open(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq") as f:
+                freq[c] = int(f.read())
+        except (OSError, ValueError):
+            pass
+    if not freq:
+        if len(allowed) > 1:
+            allowed.remove(allowed[0]) if allowed[0] == 0 else None
+        info(f"CPU frequency info unavailable, using {', '.join(f'CPU{c}' for c in allowed)}")
+        return allowed
+    top = max(freq.values())
+    cores = [c for c, f in freq.items() if f >= top * 0.95]
+    # Leave CPU0 to the system (interrupts) when there is a choice.
+    if len(cores) > 1 and 0 in cores:
+        cores.remove(0)
+    info(f"Performance cores: {', '.join(f'CPU{c}' for c in cores)} ({top / 1e6:.2f} GHz)")
+    return cores
+
+
+def _shot_worker(clock, ip, when, cookie, idx, core, queue) -> None:
+    """One shot in its own process: no shared GIL, pinned to a core, GC off while spinning."""
+    import gc
+    pinned = ""
+    if core is not None:
+        try:
+            os.sched_setaffinity(0, {core})
+            pinned = f", CPU{core}"
+        except OSError:
+            pass
+    try:  # real-time priority works only as root; ignore otherwise
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))
+        pinned += ", RT"
+    except (OSError, AttributeError):
+        try:
+            os.nice(-5)
+        except OSError:
+            pass
+    try:
+        req = _raw_request(cookie, retry=idx > 1)
+        clock.sleep_until(when - 1500)  # pre-open the TLS connection
+        with _tls_connect(ip) as s:
+            gc.collect()
+            gc.disable()
+            clock.sleep_until(when)
+            s.sendall(req)
+            drift = clock.now() - when
+            gc.enable()
+            col, text = describe_apply(_read_http(s))
+            queue.put((idx, col, f"Shot {idx}: {text} (drift {drift:+.2f} ms{pinned})"))
+    except (OSError, ssl.SSLError) as e:
+        queue.put((idx, "red", f"Shot {idx}: connection error {e}"))
 
 
 def ntp_offset_ms() -> float:
@@ -634,30 +709,32 @@ def cmd_apply(a) -> int:
         info(f"Shot {idx}: send at {datetime.fromtimestamp(when / 1000, CST):%H:%M:%S}."
              f"{int(when % 1000):03d} CST ({when - target:+.0f} ms vs target)")
 
-    results: dict[int, tuple] = {}
-
-    def shot(when: float, cookie: str, idx: int) -> None:
-        try:
-            clock.sleep_until(when - 1500)  # pre-open the TLS connection
-            with _tls_connect(ip) as s:
-                req = _raw_request(cookie, retry=idx > 1)
-                clock.sleep_until(when)
-                s.sendall(req)
-                drift = clock.now() - when
-                col, text = describe_apply(_read_http(s))
-                results[idx] = (col, f"Shot {idx}: {text} (drift {drift:+.2f} ms)")
-        except (OSError, ssl.SSLError) as e:
-            results[idx] = ("red", f"Shot {idx}: connection error {e}")
-
+    cores = [] if a.no_pin else fast_cores()
     _countdown(clock, plan[0][0] - 3000, "Firing in")
-    threads = [threading.Thread(target=shot, args=p, daemon=True) for p in plan]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(30)
+    ctx = multiprocessing.get_context("fork")
+    queue = ctx.Queue()
+    workers = []
+    for i, (when, cookie, idx) in enumerate(plan):
+        core = cores[i % len(cores)] if cores else None
+        p = ctx.Process(target=_shot_worker, args=(clock, ip, when, cookie, idx, core, queue), daemon=True)
+        p.start()
+        workers.append(p)
+    results: dict[int, tuple] = {}
+    deadline = time.time() + 40
+    while len(results) < len(workers) and time.time() < deadline:
+        try:
+            idx, col, text = queue.get(timeout=1)
+            results[idx] = (col, text)
+        except Exception:
+            pass
+    for p in workers:
+        p.join(1)
+        if p.is_alive():
+            p.terminate()
     print()
-    for idx in sorted(results):
-        log("[Result]", results[idx][1], results[idx][0])
+    for _, _, idx in plan:
+        col, text = results.get(idx, ("red", f"Shot {idx}: no result (timeout)"))
+        log("[Result]", text, col)
     if any("APPROVED" in r[1] for r in results.values()):
         ok("Done. Next: bind the account on the phone (Developer options -> Mi Unlock status), "
            "wait the required hours, then run: xiaomi-ubl unlock")
@@ -1009,6 +1086,7 @@ def main() -> int:
     s.add_argument("--advance", type=float, default=0,
                    help="shift all shots by N ms (negative = earlier)")
     s.add_argument("--force", action="store_true", help="send even if status says not ready")
+    s.add_argument("--no-pin", action="store_true", help="do not pin workers to performance cores")
     s.set_defaults(fn=cmd_apply)
 
     s = sub.add_parser("info", help="read codename and token from fastboot")
