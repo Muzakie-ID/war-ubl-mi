@@ -809,6 +809,39 @@ def _write_warlog(entry: dict) -> None:
         f.write(json.dumps(entry, default=str) + "\n")
 
 
+def _recheck_accounts(ready: list, sess: dict | None, cookie_mode: bool, force: bool = False) -> list:
+    """Right before the war: the session may have expired during a long wait.
+    A saved login is refreshed automatically from its passport cookies."""
+    info("Re-checking the session before the war...")
+    out = []
+    for c in ready:
+        try:
+            check_state(c)
+            out.append(c)
+            continue
+        except Fail as e:
+            warn(str(e))
+        except requests.RequestException as e:
+            warn(f"State check failed ({e}), keeping the session")
+            out.append(c)
+            continue
+        if cookie_mode or not sess:
+            warn("This --cookie is no longer accepted; grab a fresh one")
+            if force:
+                out.append(c)
+            continue
+        try:
+            fresh = exchange_service("apply", sess["passport"])
+            save_session("apply", fresh)
+            c2 = bbs_cookie(fresh, None)
+            check_state(c2)
+            ok("Session refreshed")
+            out.append(c2)
+        except (Fail, requests.RequestException, KeyError) as e:
+            err(f"Could not refresh the session: {e}")
+    return out
+
+
 def cmd_apply(a) -> int:
     sess = None if a.cookie else get_session("apply", refresh=False)
     cookies = [bbs_cookie(None, c) for c in a.cookie] if a.cookie else [bbs_cookie(sess, None)]
@@ -864,6 +897,10 @@ def cmd_apply(a) -> int:
 
     # ── 1. idle until the monitoring window ──
     _countdown(clock, midnight - a.monitor * 1000, "Monitoring starts in")
+    ready = _recheck_accounts(ready, sess, cookie_mode=bool(a.cookie), force=a.force)
+    if not ready:
+        err("No usable session left for the war. Log in again: xiaomi-ubl login --for apply")
+        return 1
 
     # ── 2. monitor: ping + NTP + server clock, until the plan is locked ──
     lock_at = midnight - 6000
