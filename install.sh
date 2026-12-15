@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installer xiaomi-ubl untuk Linux (Debian/Ubuntu, Fedora, Arch, openSUSE).
+# Installer xiaomi-ubl untuk Linux (Debian/Ubuntu, Fedora, Arch, openSUSE) dan Termux (Android).
 # Memasang: python3 + venv, fastboot (android-tools), aturan udev, dan perintah `xiaomi-ubl`.
 set -euo pipefail
 
@@ -8,6 +8,20 @@ APP_DIR="$HOME/.local/share/xiaomi-ubl"
 BIN_DIR="$HOME/.local/bin"
 
 say() { printf '\033[36m[Info]\033[0m %s\n' "$*"; }
+
+# ── Termux (Android): untuk war dari HP sendiri, seperti mchrbl-cli ──
+if [ -n "${PREFIX:-}" ] && echo "$PREFIX" | grep -q com.termux; then
+  say "Termux terdeteksi: memasang python, requests, cryptography..."
+  command -v termux-setup-storage >/dev/null && termux-setup-storage || true
+  pkg update -y && pkg install -y python python-cryptography
+  pip install --quiet requests
+  install -m 755 "$SRC_DIR/xiaomi-ubl.py" "$PREFIX/share/xiaomi-ubl.py"
+  printf '#!/data/data/com.termux/files/usr/bin/sh\nexec python "%s/share/xiaomi-ubl.py" "$@"\n' "$PREFIX" > "$PREFIX/bin/xiaomi-ubl"
+  chmod 755 "$PREFIX/bin/xiaomi-ubl"
+  printf '\033[32m[OK]\033[0m Selesai. Jalankan: xiaomi-ubl   (menu angka)\n'
+  printf '      Catatan: di Termux hanya war/status/log; unlock (fastboot) tetap dari PC.\n'
+  exit 0
+fi
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
 say "Memasang paket sistem (python3, venv, fastboot)..."
@@ -53,4 +67,4 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) say "Tambahkan ke ~/.bashrc:  export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
 esac
-printf '\033[32m[OK]\033[0m Selesai. Jalankan: xiaomi-ubl --help\n'
+printf '\033[32m[OK]\033[0m Selesai. Jalankan: xiaomi-ubl   (menu angka)\n'

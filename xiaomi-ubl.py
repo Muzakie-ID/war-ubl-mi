@@ -9,10 +9,12 @@ Combines two projects into one command-line tool:
                           data-center selection, fastboot token parsing and the
                           unlock flow: nonce -> device/clear -> ahaUnlock -> fastboot
 
-Commands:
-  login   --for apply|unlock   sign in to your Xiaomi account and save the session
+Run without arguments for the numbered menu. Commands:
+  cookie                       save the cookie from the Mi Community app (used to apply)
   status                       Mi Community: can this account apply for unlock?
   apply                        send the unlock application (timed for 00:00 CST, or --now)
+  warlog                       results of past wars
+  login   --for unlock         sign in to your Xiaomi account for unlocking (on the PC)
   info                         read codename and token from the phone in fastboot
   unlock                       get Xiaomi's signature and unlock the bootloader
 
@@ -401,6 +403,60 @@ def bbs_cookie(sess: dict | None, raw: str | None) -> str:
             f"versionName=5.4.11;deviceId={sess['deviceId']};")
 
 
+COOKIE_FILE = "cookie"  # cookie copied from the Mi Community app (the recommended way to apply)
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
+
+
+def normalize_cookie(raw: str) -> str:
+    c = raw.strip().strip("'\"")
+    if c.lower().startswith("cookie:"):
+        c = c[7:].strip()
+    if "new_bbs_serviceToken=" not in c:
+        raise Fail("This is not a Mi Community cookie: it must contain new_bbs_serviceToken=")
+    return c.rstrip(";") + ";"
+
+
+def save_cookie(cookie: str) -> None:
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(_session_path(COOKIE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"cookie": cookie, "saved": int(time.time())}, f)
+
+
+def apply_cookies(raw: list | None, ask_web: bool) -> tuple[list, dict | None]:
+    """Cookies for Mi Community: --cookie, else the saved app cookie, else (risky) the web login."""
+    if raw:
+        return [normalize_cookie(c) for c in raw], None
+    saved = load_session(COOKIE_FILE)
+    if saved and saved.get("cookie"):
+        return [saved["cookie"]], None
+    sess = load_session("apply")
+    if sess:
+        warn("No app cookie saved: using the web login session. An account that logged in this way "
+             "and applied right after was BLOCKED for 10 days. Prefer the cookie from the "
+             "Mi Community app (menu 1 / xiaomi-ubl cookie).")
+        if ask_web and not confirm("Use the web login session anyway?"):
+            raise Fail("Cancelled. Save the app cookie first: xiaomi-ubl cookie")
+        return [bbs_cookie(sess, None)], sess
+    raise Fail("No cookie yet. Paste the cookie from the Mi Community app: menu 1 / xiaomi-ubl cookie")
+
+
+def cmd_cookie(a) -> int:
+    print("Copy the Cookie header of https://sgp-api.buy.mi.com/bbs/api/global/apply/bl-auth from the\n"
+          "Mi Community app (HTTP Toolkit / PCAPdroid / Proxyman), starting with new_bbs_serviceToken=")
+    raw = a.value or getpass.getpass(f"{C['blue']}{'[Input]':<12}{C['reset']} Paste cookie (hidden): ")
+    cookie = normalize_cookie(raw)
+    try:
+        check_state(cookie)
+    except Fail as e:
+        err(str(e))
+        if not confirm("The server did not accept it. Save anyway?"):
+            return 1
+    save_cookie(cookie)
+    ok(f"Cookie saved to {_session_path(COOKIE_FILE)} (readable only by you)")
+    return 0
+
+
 def check_state(cookie: str) -> bool:
     r = requests.get(f"https://{API_HOST}{STATE_PATH}", timeout=15,
                      headers={"Cookie": cookie, "User-Agent": BBS_UA, "Accept": "application/json"})
@@ -410,7 +466,7 @@ def check_state(cookie: str) -> bool:
         raise Fail(f"State check: HTTP {r.status_code}, not JSON")
     debug(f"state: {j}")
     if j.get("code") == 100004:
-        raise Fail("Session expired (100004 need login). Run: xiaomi-ubl login --for apply")
+        raise Fail("Cookie expired (100004 need login): copy a fresh cookie from the Mi Community app (menu 1)")
     if j.get("code") != 0:
         raise Fail(f"State check error {j.get('code')}: {j.get('msg') or j.get('message')}")
     d = j.get("data") or {}
@@ -759,7 +815,7 @@ def _countdown(clock: Clock, until_ms: float, label: str) -> None:
 
 
 # ───────────────────────────── shot workers ───────────────────────────── #
-def _shot_worker(clock, ip, when, cookie, idx, core, queue) -> None:
+def _shot_worker(clock, ip, when, cookie, idx, core, conn) -> None:
     """One shot in its own process: no shared GIL, pinned to a core, GC off while spinning."""
     import gc
     rec = {"shot": idx, "planned_send": when, "core": core, "rt": False}
@@ -796,7 +852,8 @@ def _shot_worker(clock, ip, when, cookie, idx, core, queue) -> None:
                    date=_date_ms(hdr), ts=j.get("ts"), response=j)
     except (OSError, ssl.SSLError, ValueError, IndexError) as e:
         rec["error"] = str(e)
-    queue.put(rec)
+    conn.send(rec)
+    conn.close()
 
 
 # ───────────────────────────── apply command ───────────────────────────── #
@@ -826,7 +883,7 @@ def _recheck_accounts(ready: list, sess: dict | None, cookie_mode: bool, force: 
             out.append(c)
             continue
         if cookie_mode or not sess:
-            warn("This --cookie is no longer accepted; grab a fresh one")
+            warn("The cookie is no longer accepted; copy a fresh one from the app (menu 1)")
             if force:
                 out.append(c)
             continue
@@ -876,9 +933,20 @@ def calibrate_server_clock(mon: "Monitor", clock: Clock, seconds: int) -> None:
     compare_clocks(mon, clock)
 
 
+def _wake_lock() -> None:
+    """Termux: keep Android from suspending the war (like war-ubl)."""
+    if shutil.which("termux-wake-lock") and os.system("termux-wake-lock >/dev/null 2>&1") == 0:
+        import atexit
+        atexit.register(lambda: os.system("termux-wake-unlock >/dev/null 2>&1"))
+        ok("Termux wake-lock on")
+
+
+MAX_SHOTS_PER_ACCOUNT = 4
+
+
 def cmd_apply(a) -> int:
-    sess = None if a.cookie else get_session("apply", refresh=False)
-    cookies = [bbs_cookie(None, c) for c in a.cookie] if a.cookie else [bbs_cookie(sess, None)]
+    cookies, sess = apply_cookies(a.cookie, ask_web=True)
+    _wake_lock()
 
     ready = []
     for i, c in enumerate(cookies, 1):
@@ -933,7 +1001,7 @@ def cmd_apply(a) -> int:
 
     # ── 1. idle until the monitoring window ──
     _countdown(clock, midnight - a.monitor * 1000, "Monitoring starts in")
-    ready = _recheck_accounts(ready, sess, cookie_mode=bool(a.cookie), force=a.force)
+    ready = _recheck_accounts(ready, sess, cookie_mode=sess is None, force=a.force)
     if not ready:
         err("No usable session left for the war. Log in again: xiaomi-ubl login --for apply")
         return 1
@@ -984,9 +1052,11 @@ def cmd_apply(a) -> int:
     unc = math.hypot(jit, clock_unc)
     # Default net from real results: the ticket landed ~50 ms BEFORE NTP midnight and the quota
     # was gone ~25 ms later, so the net leans early and shots sit ~--spacing ms apart.
-    before = a.before if a.before is not None else max(120.0, 60 + 3 * unc)
-    after = a.after if a.after is not None else max(40.0, 2 * unc)
-    n = a.shots if a.shots else min(12, max(3, round((before + after) / a.spacing) + 1))
+    before = a.before if a.before is not None else max(60.0, 30 + 2 * unc)
+    after = a.after if a.after is not None else max(30.0, 2 * unc)
+    # Few shots per account: fewer requests are gentler on the account.
+    per_acc = MAX_SHOTS_PER_ACCOUNT * len(ready)
+    n = a.shots if a.shots else min(per_acc, max(3, round((before + after) / a.spacing) + 1))
     n = max(1, n)
     arrivals = [0.0] if n == 1 else [-before + (before + after) * i / (n - 1) for i in range(n)]
     plan = [(target - one_way + arr + a.advance, ready[i % len(ready)], i + 1, arr)
@@ -1005,23 +1075,29 @@ def cmd_apply(a) -> int:
              + (f" on CPU{cores[(idx - 1) % len(cores)]}" if cores else ""))
 
     # ── 4. fire: one process per shot ──
+    # One pipe per worker, no multiprocessing.Queue: Android/Termux has no sem_open.
     ctx = multiprocessing.get_context("fork")
-    queue = ctx.Queue()
-    workers = []
+    workers, pipes = [], []
     for i, (when, cookie, idx, _) in enumerate(plan):
         core = cores[i % len(cores)] if cores else None
-        p = ctx.Process(target=_shot_worker, args=(clock, ip, when, cookie, idx, core, queue), daemon=True)
+        rd, wr = ctx.Pipe(duplex=False)
+        p = ctx.Process(target=_shot_worker, args=(clock, ip, when, cookie, idx, core, wr), daemon=True)
         p.start()
+        wr.close()
         workers.append(p)
+        pipes.append(rd)
     _countdown(clock, plan[0][0], "Firing in")
     recs: dict[int, dict] = {}
     deadline = time.time() + 45
-    while len(recs) < len(workers) and time.time() < deadline:
-        try:
-            r = queue.get(timeout=1)
-            recs[r["shot"]] = r
-        except Exception:
-            pass
+    from multiprocessing.connection import wait as _mp_wait
+    while pipes and time.time() < deadline:
+        for rd in _mp_wait(pipes, timeout=1):
+            try:
+                r = rd.recv()
+                recs[r["shot"]] = r
+            except (EOFError, OSError):
+                pass
+            pipes.remove(rd)
     for p in workers:
         p.join(1)
         if p.is_alive():
@@ -1080,8 +1156,8 @@ def cmd_warlog(a) -> int:
 
 
 def cmd_status(a) -> int:
-    cookie = bbs_cookie(None, a.cookie) if a.cookie else bbs_cookie(get_session("apply", False), None)
-    check_state(cookie)
+    cookies, _ = apply_cookies([a.cookie] if a.cookie else None, ask_web=False)
+    check_state(cookies[0])
     return 0
 
 
@@ -1422,7 +1498,7 @@ def cmd_login(a) -> int:
 
 
 def cmd_logout(a) -> int:
-    for kind in ("apply", "unlock"):
+    for kind in ("apply", "unlock", COOKIE_FILE, DEVICE_FILE):
         p = _session_path(kind)
         if os.path.exists(p):
             os.remove(p)
@@ -1431,7 +1507,89 @@ def cmd_logout(a) -> int:
 
 
 # ───────────────────────────── main ───────────────────────────── #
+def _menu_choice(title: str, items: list) -> str:
+    print(f"\n{C['bold']}{title}{C['reset']}")
+    for key, label in items:
+        print(f"  {C['cyan']}{key}{C['reset']}. {label}")
+    return ask("Pilih nomor: ")
+
+
+def _menu_run(args: list) -> None:
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        print()
+        warn("Dibatalkan")
+
+
+def menu() -> int:
+    print(f"{C['cyan']}{'=' * 50}{C['reset']}\n{C['bold']}  xiaomi-ubl {VERSION}{C['reset']}"
+          f" — unlock bootloader Xiaomi\n{C['cyan']}{'=' * 50}{C['reset']}")
+    while True:
+        saved = load_session(COOKIE_FILE)
+        cookie_state = (f"tersimpan {datetime.fromtimestamp(saved['saved']):%d/%m %H:%M}"
+                        if saved else "belum ada")
+        c = _menu_choice("MENU", [
+            ("1", f"Input / ganti cookie aplikasi Mi Community ({cookie_state})"),
+            ("2", "Cek status akun"),
+            ("3", "Mulai war (otomatis jam 23:00 WIB / 00:00 CST)"),
+            ("4", "Lihat log war"),
+            ("5", "Unlock bootloader (PC + kabel USB)"),
+            ("0", "Keluar"),
+        ])
+        if c == "1":
+            _menu_run(["cookie"])
+        elif c == "2":
+            _menu_run(["status"])
+        elif c == "3":
+            if not IS_TERMUX and not os.environ.get("TMUX") and not os.environ.get("STY"):
+                warn("Tidak di dalam tmux/screen: kalau SSH/terminal tertutup, war batal.")
+            info("War berjalan sampai selesai; Ctrl-C untuk membatalkan.")
+            _menu_run(["apply"])
+        elif c == "4":
+            _menu_run(["warlog"])
+        elif c == "5":
+            unlock_menu()
+        elif c == "0":
+            return 0
+        else:
+            warn("Pilihan tidak dikenal")
+
+
+def unlock_menu() -> None:
+    while True:
+        c = _menu_choice("UNLOCK BOOTLOADER", [
+            ("1", "Login akun Xiaomi (sesi unlock)"),
+            ("2", "Baca info HP (fastboot)"),
+            ("3", "Cek sisa masa tunggu (tanpa unlock)"),
+            ("4", "UNLOCK sekarang (semua data HP terhapus)"),
+            ("0", "Kembali"),
+        ])
+        if c == "1":
+            _menu_run(["login", "--for", "unlock"])
+        elif c == "2":
+            _menu_run(["info"])
+        elif c == "3":
+            _menu_run(["unlock", "--dry-run"])
+        elif c == "4":
+            _menu_run(["unlock"])
+        elif c == "0":
+            return
+        else:
+            warn("Pilihan tidak dikenal")
+
+
 def main() -> int:
+    if len(sys.argv) == 1:
+        try:
+            return menu()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 0
+    return run(sys.argv[1:])
+
+
+def run(argv: list) -> int:
     global VERBOSE
     p = argparse.ArgumentParser(prog="xiaomi-ubl", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1446,6 +1604,10 @@ def main() -> int:
     s.add_argument("--user", help="Xiaomi ID / email / phone")
     s.set_defaults(fn=cmd_login)
 
+    s = sub.add_parser("cookie", help="save the cookie from the Mi Community app (used by apply/status)")
+    s.add_argument("value", nargs="?", help="the cookie (asked for when omitted)")
+    s.set_defaults(fn=cmd_cookie)
+
     s = sub.add_parser("logout", help="delete saved sessions")
     s.set_defaults(fn=cmd_logout)
 
@@ -1458,8 +1620,8 @@ def main() -> int:
                    help="raw Cookie header instead of saved login; repeat for several accounts")
     s.add_argument("--now", action="store_true", help="send one request right now")
     s.add_argument("--test", action="store_true", help="rehearsal: the war is 60 s from now")
-    s.add_argument("--shots", type=int, help="number of shots (default: net width / --spacing, 3..12)")
-    s.add_argument("--spacing", type=float, default=20, help="target gap between shots in ms (default 20)")
+    s.add_argument("--shots", type=int, help="number of shots (default: net width / --spacing, max 4 per account)")
+    s.add_argument("--spacing", type=float, default=30, help="target gap between shots in ms (default 30)")
     s.add_argument("--before", type=float, help="net starts N ms before server 00:00 (default auto)")
     s.add_argument("--after", type=float, help="net ends N ms after server 00:00 (default auto)")
     s.add_argument("--advance", type=float, default=0,
@@ -1491,7 +1653,7 @@ def main() -> int:
     s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     s.set_defaults(fn=cmd_unlock)
 
-    a = p.parse_args()
+    a = p.parse_args(argv)
     VERBOSE = a.verbose
     try:
         return a.fn(a)
