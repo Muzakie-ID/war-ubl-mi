@@ -67,13 +67,21 @@ Setelah disetujui: di HP target, login akun yang sama → Developer options → 
 xiaomi-ubl login --for unlock       # sesi terpisah (sid unlockApi)
 # HP: matikan, tahan Volume Down + Power → fastboot, sambungkan USB
 xiaomi-ubl info                     # cek codename & token
-xiaomi-ubl unlock --dry-run         # tanya Xiaomi saja: berapa jam lagi harus menunggu
+xiaomi-ubl unlock --dry-run         # tanya Xiaomi saja: berapa jam lagi (bisa tanpa HP, pakai token tersimpan)
 xiaomi-ubl unlock                   # minta tanda tangan, stage, oem unlock (SEMUA DATA TERHAPUS)
 ```
 
 Opsi: `--zone Singapore|China|India|Russia|Europe` (paksa data center), `--save-token token.bin` (simpan tanda tangan untuk di-flash manual), `--serial` (jika lebih dari satu device), `-v` (log debug).
 
 Kode error penting: `20036` masih masa tunggu (ditampilkan sisa jam), `20031` device belum terikat / data center salah (script otomatis mencoba zona lain), `20030` baru unlock device lain dalam 30 hari.
+
+## Menjalankan di VPS
+
+- `login`, `status`, `apply`, `warlog` jalan normal di VPS. VPS justru cocok untuk war: koneksinya stabil, dan lokasi dekat Singapura (server API ada di sana) memberi ping kecil.
+- Jalankan war di dalam `tmux` / `screen` supaya tetap jalan kalau SSH putus: `tmux new -s war` → `xiaomi-ubl apply` → lepas dengan `Ctrl-b d`, kembali dengan `tmux attach -t war`.
+- `info` dan `unlock` (flash) **harus** di komputer yang tersambung kabel USB ke HP; VPS tidak punya USB.
+- Cek sisa masa tunggu tanpa HP: jalankan sekali `xiaomi-ubl info` di PC (token disimpan), atau berikan token manual:
+  `xiaomi-ubl unlock --dry-run --product <codename> --token <token>`.
 
 ## Keamanan
 

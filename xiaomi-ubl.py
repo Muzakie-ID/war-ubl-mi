@@ -1143,7 +1143,10 @@ class Fastboot:
 
     def wait_device(self) -> str:
         info("Waiting for a device in fastboot mode (Volume Down + Power, connect USB)...")
-        for _ in range(120):
+        for i in range(120):
+            if i == 10:
+                warn("Still no device. This must run on the computer the phone is plugged into "
+                     "(a VPS/server has no USB). Check: cable, 'lsusb' shows 18d1/2717, fastboot mode.")
             _, out = self.run("devices")
             devs = [l.split()[0] for l in out.splitlines() if l.strip().endswith("fastboot")]
             if devs:
@@ -1193,13 +1196,36 @@ class Fastboot:
             os.unlink(path)
 
 
+DEVICE_FILE = "device"  # last product/token read from fastboot, for checks without the phone
+
+
+def save_device(product: str, token: str) -> None:
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(_session_path(DEVICE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"product": product, "token": token, "saved": int(time.time())}, f)
+
+
+def _fastboot_device_present() -> bool:
+    exe = shutil.which("fastboot")
+    if not exe:
+        return False
+    try:
+        out = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(l.strip().endswith("fastboot") for l in out.splitlines())
+
+
 def cmd_info(a) -> int:
     fb = Fastboot(a.serial)
     fb.wait_device()
     product = fb.getvar("product")
     token = fb.token()
+    save_device(product, token)
     ok(f"product (codename): {product}")
     ok(f"token: {token}")
+    info("Saved: 'xiaomi-ubl unlock --dry-run' can now check the wait time without the phone")
     for v in ("unlocked", "device-state"):
         val = fb.getvar(v)
         if val:
@@ -1210,13 +1236,27 @@ def cmd_info(a) -> int:
 def cmd_unlock(a) -> int:
     sess = get_session("unlock", refresh=True)
     api = UnlockApi(sess)
-    fb = Fastboot(a.serial)
-    fb.wait_device()
-    product = fb.getvar("product")
-    if not product:
-        raise Fail("Could not read codename (getvar product)")
-    token = fb.token()
+    fb = None
+    saved = load_session(DEVICE_FILE) or {}
+    if a.product and a.token:
+        product, token = a.product, a.token
+        info(f"Using the given product {product} and token (no phone needed)")
+    elif a.dry_run and saved and not a.serial and not _fastboot_device_present():
+        product, token = saved["product"], saved["token"]
+        info(f"No phone connected: checking with the token saved on "
+             f"{datetime.fromtimestamp(saved['saved']):%Y-%m-%d %H:%M} ({product})")
+    else:
+        fb = Fastboot(a.serial)
+        fb.wait_device()
+        product = fb.getvar("product")
+        if not product:
+            raise Fail("Could not read codename (getvar product)")
+        token = fb.token()
+        save_device(product, token)
     ok(f"Device {product}, token {len(token)} chars")
+    if fb is None and not a.dry_run:
+        a.dry_run = True
+        warn("No phone connected: running as --dry-run (the signature cannot be flashed)")
 
     dc = zone_for_uid(sess["userId"])
     first = [DOMAINS[dc]] if dc in DOMAINS else []
@@ -1366,6 +1406,8 @@ def main() -> int:
     s.add_argument("--dry-run", action="store_true",
                    help="only ask Xiaomi (shows remaining wait hours), do not unlock")
     s.add_argument("--save-token", metavar="FILE", help="also save the signed blob to FILE")
+    s.add_argument("--product", help="device codename, to check without the phone (with --token)")
+    s.add_argument("--token", help="device token from 'fastboot getvar token' / 'oem get_token'")
     s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     s.set_defaults(fn=cmd_unlock)
 
