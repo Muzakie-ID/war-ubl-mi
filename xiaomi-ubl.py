@@ -27,6 +27,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -41,7 +42,9 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse
 
 try:
@@ -454,21 +457,33 @@ def _raw_request(cookie: str, retry: bool) -> bytes:
     return head.encode() + body
 
 
-def _read_http(sock) -> dict:
-    data = b""
-    while True:
-        try:
-            chunk = sock.recv(65536)
-        except (OSError, ssl.SSLError):
-            break
+_HEAD_REQ = (f"HEAD / HTTP/1.1\r\nHost: {API_HOST}\r\nUser-Agent: {BBS_UA}\r\n"
+             f"Connection: keep-alive\r\n\r\n").encode()
+
+
+def _read_http(sock, head: bool = False) -> tuple[int, dict, bytes]:
+    """Reads one HTTP/1.1 response; stops at Content-Length so keep-alive works."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(65536)
         if not chunk:
-            break
-        data += chunk
-    if b"\r\n\r\n" not in data:
-        return {}
-    head, body = data.split(b"\r\n\r\n", 1)
-    hl = head.lower()
-    if b"transfer-encoding: chunked" in hl:
+            raise ConnectionError("connection closed by server")
+        buf += chunk
+    raw_head, body = buf.split(b"\r\n\r\n", 1)
+    lines = raw_head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    hdr = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        hdr[k.strip().lower()] = v.strip()
+    if head or status in (204, 304):
+        return status, hdr, b""
+    if "chunked" in hdr.get("transfer-encoding", ""):
+        while not body.endswith(b"0\r\n\r\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body += chunk
         out = b""
         while body:
             line, _, rest = body.partition(b"\r\n")
@@ -481,15 +496,32 @@ def _read_http(sock) -> dict:
             out += rest[:size]
             body = rest[size + 2:]
         body = out
-    if b"content-encoding: gzip" in hl:
+    elif "content-length" in hdr:
+        n = int(hdr["content-length"])
+        while len(body) < n:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+    else:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+    if "gzip" in hdr.get("content-encoding", ""):
         try:
             body = gzip.decompress(body)
         except OSError:
             pass
+    return status, hdr, body
+
+
+def _date_ms(hdr: dict) -> float | None:
     try:
-        return json.loads(body.decode("utf-8", "ignore"))
-    except ValueError:
-        return {}
+        return parsedate_to_datetime(hdr["date"]).timestamp() * 1000
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 _TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", 12)
@@ -506,16 +538,22 @@ def _tune_socket(sock) -> None:
             pass
 
 
-def _tls_connect(ip: str):
+def _tls_connect(ip: str, warm: bool = True):
+    """TLS connection to the API. warm=True sends one HEAD first: the first request on a
+    fresh connection is much slower than the next ones, so shots must not pay for it."""
     raw = socket.create_connection((ip, 443), timeout=10)
     _tune_socket(raw)
     s = ssl.create_default_context().wrap_socket(raw, server_hostname=API_HOST)
-    _tune_socket(s)  # QUICKACK is reset by the kernel, set it again after the handshake
+    _tune_socket(s)
+    if warm:
+        s.sendall(_HEAD_REQ)
+        _read_http(s, head=True)
+        _tune_socket(s)  # QUICKACK is one-shot in the kernel, set it again
     return s
 
 
 def fast_cores() -> list[int]:
-    """CPUs with the highest max frequency (big / performance cores), like war-ubl's Berserk."""
+    """CPUs with the highest max frequency (big / performance cores); CPU0 stays for the system."""
     allowed = sorted(os.sched_getaffinity(0))
     freq = {}
     for c in allowed:
@@ -524,85 +562,53 @@ def fast_cores() -> list[int]:
                 freq[c] = int(f.read())
         except (OSError, ValueError):
             pass
-    if not freq:
-        if len(allowed) > 1:
-            allowed.remove(allowed[0]) if allowed[0] == 0 else None
-        info(f"CPU frequency info unavailable, using {', '.join(f'CPU{c}' for c in allowed)}")
-        return allowed
-    top = max(freq.values())
-    cores = [c for c, f in freq.items() if f >= top * 0.95]
-    # Leave CPU0 to the system (interrupts) when there is a choice.
+    if freq:
+        top = max(freq.values())
+        cores = [c for c, f in freq.items() if f >= top * 0.95]
+        label = f" ({top / 1e6:.2f} GHz)"
+    else:
+        cores, label = allowed, " (no frequency info)"
     if len(cores) > 1 and 0 in cores:
         cores.remove(0)
-    info(f"Performance cores: {', '.join(f'CPU{c}' for c in cores)} ({top / 1e6:.2f} GHz)")
+    info(f"Worker cores: {', '.join(f'CPU{c}' for c in cores)}{label}; CPU0 left for the system")
     return cores
 
 
-def _shot_worker(clock, ip, when, cookie, idx, core, queue) -> None:
-    """One shot in its own process: no shared GIL, pinned to a core, GC off while spinning."""
-    import gc
-    pinned = ""
-    if core is not None:
-        try:
-            os.sched_setaffinity(0, {core})
-            pinned = f", CPU{core}"
-        except OSError:
-            pass
-    try:  # real-time priority works only as root; ignore otherwise
-        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))
-        pinned += ", RT"
-    except (OSError, AttributeError):
-        try:
-            os.nice(-5)
-        except OSError:
-            pass
+# ───────────────────────────── time sources ───────────────────────────── #
+NTP_SERVERS = ("time.google.com", "time.cloudflare.com", "pool.ntp.org")
+
+
+def _local_ms() -> float:
+    return time.time_ns() / 1e6
+
+
+def ntp_sample(server: str) -> tuple[float, float]:
+    """(offset, delay) in ms. True time = local time + offset."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2)
     try:
-        req = _raw_request(cookie, retry=idx > 1)
-        clock.sleep_until(when - 1500)  # pre-open the TLS connection
-        with _tls_connect(ip) as s:
-            gc.collect()
-            gc.disable()
-            clock.sleep_until(when)
-            s.sendall(req)
-            drift = clock.now() - when
-            gc.enable()
-            col, text = describe_apply(_read_http(s))
-            queue.put((idx, col, f"Shot {idx}: {text} (drift {drift:+.2f} ms{pinned})"))
-    except (OSError, ssl.SSLError) as e:
-        queue.put((idx, "red", f"Shot {idx}: connection error {e}"))
+        t1 = _local_ms()
+        s.sendto(b"\x1b" + 47 * b"\0", (server, 123))
+        data, _ = s.recvfrom(1024)
+        t4 = _local_ms()
+    finally:
+        s.close()
 
-
-def ntp_offset_ms() -> float:
-    """Local clock error vs NTP, in ms (add to local time to get true time)."""
-    for server in ("time.google.com", "pool.ntp.org", "time.cloudflare.com"):
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(3)
-            t1 = time.time()
-            s.sendto(b"\x1b" + 47 * b"\0", (server, 123))
-            data, _ = s.recvfrom(1024)
-            t4 = time.time()
-            s.close()
-
-            def ts(o):
-                sec, frac = struct.unpack("!II", data[o:o + 8])
-                return sec - 2208988800 + frac / 2 ** 32
-            off = ((ts(32) - t1) + (ts(40) - t4)) / 2 * 1000
-            ok(f"NTP {server}: local clock offset {off:+.1f} ms")
-            return off
-        except (OSError, struct.error):
-            continue
-    warn("NTP unreachable, using the local clock (make sure it is synced: timedatectl)")
-    return 0.0
+    def ts(o):
+        sec, frac = struct.unpack("!II", data[o:o + 8])
+        return (sec - 2208988800 + frac / 2 ** 32) * 1000
+    t2, t3 = ts(32), ts(40)
+    return ((t2 - t1) + (t3 - t4)) / 2, (t4 - t1) - (t3 - t2)
 
 
 class Clock:
-    def __init__(self, offset_ms: float):
-        self.base = time.time() * 1000 + offset_ms
-        self.perf = time.perf_counter_ns()
+    """True time = local clock + offset (offset from NTP). Picklable for the workers."""
+
+    def __init__(self, offset_ms: float = 0.0):
+        self.offset = offset_ms
 
     def now(self) -> float:
-        return self.base + (time.perf_counter_ns() - self.perf) / 1e6
+        return _local_ms() + self.offset
 
     def sleep_until(self, target_ms: float) -> None:
         while True:
@@ -616,27 +622,128 @@ class Clock:
             # last ~2 ms: busy-wait for precision
 
 
-def measure_rtt(ip: str, n: int = 5) -> float:
-    """Request round trip on an already-open TLS connection (handshake excluded)."""
-    samples = []
-    req = (f"HEAD / HTTP/1.1\r\nHost: {API_HOST}\r\nUser-Agent: {BBS_UA}\r\n"
-           f"Connection: close\r\n\r\n").encode()
-    for _ in range(n):
+class Monitor:
+    """Watches the network and the clocks while waiting for the war.
+
+    * ping: HEAD on a warm keep-alive TLS connection (same conditions as a shot)
+    * NTP: every ~45 s to several servers, the lowest-delay sample wins
+    * server clock: from the HTTP Date header. It has 1 s resolution, so probes are timed to
+      land exactly on the estimated second boundary: each answer (old or new second) halves
+      the uncertainty, like a bisection.
+    """
+
+    def __init__(self, ip: str):
+        self.ip = ip
+        self.sock = None
+        self.rtt = deque(maxlen=60)
+        self.ntp = deque(maxlen=12)       # (offset, delay, server)
+        self.ntp_last = 0.0
+        self.srv = deque(maxlen=120)      # (mid_local_ms, date_ms)
+        self.srv_lo, self.srv_hi = -math.inf, math.inf
+
+    # -- network --
+    def _conn(self):
+        if self.sock is None:
+            self.sock = _tls_connect(self.ip, warm=True)
+        return self.sock
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def probe(self) -> None:
         try:
-            with _tls_connect(ip) as s:
-                t0 = time.perf_counter()
-                s.sendall(req)
-                s.recv(1024)
-                samples.append((time.perf_counter() - t0) * 1000)
-        except (OSError, ssl.SSLError) as e:
-            debug(f"rtt: {e}")
-        time.sleep(0.3)
-    if not samples:
-        warn("Could not measure latency, assuming 200 ms")
-        return 200.0
-    rtt = statistics.median(samples)
-    info(f"Latency to {API_HOST}: median {rtt:.0f} ms (samples {', '.join(f'{x:.0f}' for x in samples)})")
-    return rtt
+            s = self._conn()
+            t0 = _local_ms()
+            s.sendall(_HEAD_REQ)
+            _, hdr, _ = _read_http(s, head=True)
+            t1 = _local_ms()
+        except (OSError, ssl.SSLError, ValueError, IndexError) as e:
+            debug(f"probe: {e}")
+            self.close()
+            return
+        if hdr.get("connection", "").lower() == "close":
+            self.close()
+        self.rtt.append(t1 - t0)
+        d = _date_ms(hdr)
+        if d is not None:
+            self.srv.append(((t0 + t1) / 2, d))
+            self._update_server()
+
+    def _update_server(self) -> None:
+        # Server local-offset `o` must satisfy: date <= mid + o < date + 1000 for every sample.
+        samples = list(self.srv)
+        while samples:
+            lo = max(d - m for m, d in samples)
+            hi = min(d + 1000 - m for m, d in samples)
+            if lo <= hi:
+                self.srv_lo, self.srv_hi = lo, hi
+                return
+            samples.pop(0)  # inconsistent (route jitter): forget the oldest
+
+    def update_ntp(self) -> None:
+        self.ntp_last = time.time()
+        for server in NTP_SERVERS:
+            try:
+                off, delay = ntp_sample(server)
+                self.ntp.append((off, delay, server))
+            except (OSError, struct.error):
+                continue
+
+    # -- estimates --
+    def rtt_stats(self) -> tuple[float, float, float]:
+        """(median, p10, jitter) in ms; jitter is the robust std (1.4826 * MAD)."""
+        if not self.rtt:
+            return 200.0, 200.0, 50.0
+        xs = sorted(self.rtt)
+        med = statistics.median(xs)
+        p10 = xs[int(len(xs) * 0.1)]
+        mad = statistics.median(abs(x - med) for x in xs)
+        return med, p10, max(1.4826 * mad, 0.5)
+
+    def ntp_best(self) -> tuple[float, float, str] | None:
+        return min(self.ntp, key=lambda x: x[1]) if self.ntp else None
+
+    def server_offset_local(self) -> tuple[float, float] | None:
+        """(server - local offset, uncertainty) in ms, once narrower than one second."""
+        if not math.isfinite(self.srv_lo) or self.srv_hi - self.srv_lo >= 1000:
+            return None
+        # The bisection can shrink to ~0 ms, but route asymmetry/jitter is invisible to it:
+        # never claim better than the ping jitter.
+        half = max((self.srv_hi - self.srv_lo) / 2, self.rtt_stats()[2], 1.0)
+        return (self.srv_lo + self.srv_hi) / 2, half
+
+    def next_probe_at(self, interval_s: float) -> float:
+        """Local time (ms) of the next probe: aimed at the next server second boundary."""
+        now = _local_ms()
+        med = self.rtt_stats()[0]
+        if not math.isfinite(self.srv_lo) or not self.rtt:
+            return now + interval_s * 1000
+        o = (self.srv_lo + self.srv_hi) / 2 if self.srv_hi - self.srv_lo < 1000 else self.srv_lo + 500
+        o += random.uniform(-1, 1) * min(5.0, (self.srv_hi - self.srv_lo) / 4)
+        boundary = math.ceil((now + interval_s * 1000 + o) / 1000) * 1000  # server time
+        return boundary - o - med / 2                                       # local send time
+
+    def status_line(self, clock: Clock, target: float) -> str:
+        med, p10, jit = self.rtt_stats()
+        parts = [f"T-{_hms(target - clock.now())}", f"ping {med:.0f}ms (min {p10:.0f}, ±{jit:.1f})"]
+        b = self.ntp_best()
+        parts.append(f"NTP {b[0]:+.1f}ms ±{b[1] / 2:.0f}" if b else "NTP n/a")
+        so = self.server_offset_local()
+        if so:
+            parts.append(f"server clock {so[0] - clock.offset:+.0f}ms ±{so[1]:.0f}")
+        else:
+            parts.append("server clock: measuring")
+        return " | ".join(parts)
+
+
+def _hms(ms: float) -> str:
+    s = max(0, int(ms / 1000))
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
 def _countdown(clock: Clock, until_ms: float, label: str) -> None:
@@ -644,13 +751,62 @@ def _countdown(clock: Clock, until_ms: float, label: str) -> None:
         left = until_ms - clock.now()
         if left <= 0:
             break
-        s = int(left / 1000)
         if _TTY:
-            print(f"\r{C['cyan']}{'[Wait]':<12}{C['reset']} {label} "
-                  f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}   ", end="", flush=True)
+            print(f"\r{C['cyan']}{'[Wait]':<12}{C['reset']} {label} {_hms(left)}   ", end="", flush=True)
         time.sleep(min(0.25, max(left / 1000, 0.01)))
     if _TTY:
         print()
+
+
+# ───────────────────────────── shot workers ───────────────────────────── #
+def _shot_worker(clock, ip, when, cookie, idx, core, queue) -> None:
+    """One shot in its own process: no shared GIL, pinned to a core, GC off while spinning."""
+    import gc
+    rec = {"shot": idx, "planned_send": when, "core": core, "rt": False}
+    if core is not None:
+        try:
+            os.sched_setaffinity(0, {core})
+        except OSError:
+            rec["core"] = None
+    try:  # real-time priority works only as root; otherwise a nicer nice
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))
+        rec["rt"] = True
+    except (OSError, AttributeError):
+        try:
+            os.nice(-5)
+        except OSError:
+            pass
+    try:
+        req = _raw_request(cookie, retry=idx > 1)
+        clock.sleep_until(when - 2500)
+        with _tls_connect(ip, warm=True) as s:  # warm connection, like the measured ping
+            gc.collect()
+            gc.disable()
+            clock.sleep_until(when)
+            s.sendall(req)
+            t_send = clock.now()
+            gc.enable()
+            status, hdr, body = _read_http(s)
+            t_recv = clock.now()
+        try:
+            j = json.loads(body.decode("utf-8", "ignore"))
+        except ValueError:
+            j = {}
+        rec.update(sent=t_send, drift=t_send - when, rtt=t_recv - t_send, http=status,
+                   date=_date_ms(hdr), ts=j.get("ts"), response=j)
+    except (OSError, ssl.SSLError, ValueError, IndexError) as e:
+        rec["error"] = str(e)
+    queue.put(rec)
+
+
+# ───────────────────────────── apply command ───────────────────────────── #
+WARLOG = os.path.join(CONFIG_DIR, "war-log.jsonl")
+
+
+def _write_warlog(entry: dict) -> None:
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    with open(WARLOG, "a") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
 
 
 def cmd_apply(a) -> int:
@@ -687,57 +843,160 @@ def cmd_apply(a) -> int:
 
     ip = socket.getaddrinfo(API_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
     info(f"{API_HOST} -> {ip}")
-    clock = Clock(ntp_offset_ms())
+    mon = Monitor(ip)
+    mon.update_ntp()
+    best = mon.ntp_best()
+    clock = Clock(best[0] if best else 0.0)
+    if best:
+        ok(f"NTP {best[2]}: local clock offset {best[0]:+.1f} ms (±{best[1] / 2:.0f})")
+    else:
+        warn("NTP unreachable: the server clock (HTTP Date) will be used once measured")
+
     if a.test:
-        target = clock.now() + 25_000
-        warn("TEST mode: target is 25 s from now, not midnight")
+        midnight = clock.now() + 60_000
+        warn("TEST mode: the 'midnight' is 60 s from now")
     else:
         nxt = (datetime.now(CST) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        target = nxt.timestamp() * 1000
-    info(f"Target: {datetime.fromtimestamp(target / 1000, CST):%Y-%m-%d %H:%M:%S} CST (UTC+8) = "
-         f"{datetime.fromtimestamp(target / 1000).astimezone():%H:%M:%S %Z} local")
-
-    _countdown(clock, target - 20_000, "Measuring latency in")
-    rtt = measure_rtt(ip)
-    one_way = rtt / 2
-    base = target - one_way + a.advance
-    n = max(1, a.shots)
-    w = a.window
-    offsets = [0.0] if n == 1 else [-w + 2 * w * i / (n - 1) for i in range(n)]
-    plan = [(base + off, ready[i % len(ready)], i + 1) for i, off in enumerate(offsets)]
-    for when, _, idx in plan:
-        info(f"Shot {idx}: send at {datetime.fromtimestamp(when / 1000, CST):%H:%M:%S}."
-             f"{int(when % 1000):03d} CST ({when - target:+.0f} ms vs target)")
-
+        midnight = nxt.timestamp() * 1000
+    info(f"War at {datetime.fromtimestamp(midnight / 1000, CST):%Y-%m-%d %H:%M:%S} CST = "
+         f"{datetime.fromtimestamp(midnight / 1000).astimezone():%H:%M:%S %Z} local")
     cores = [] if a.no_pin else fast_cores()
-    _countdown(clock, plan[0][0] - 3000, "Firing in")
+
+    # ── 1. idle until the monitoring window ──
+    _countdown(clock, midnight - a.monitor * 1000, "Monitoring starts in")
+
+    # ── 2. monitor: ping + NTP + server clock, until the plan is locked ──
+    lock_at = midnight - 6000
+    info("Monitoring network and clocks (Ctrl-C to stop)...")
+    last_line = 0.0
+    while clock.now() < lock_at:
+        if time.time() - mon.ntp_last > 45:
+            mon.update_ntp()
+            b = mon.ntp_best()
+            if b:
+                clock.offset = b[0]
+        left = midnight - clock.now()
+        interval = 1.0 if left < 60_000 else 2.0
+        nxt_local = min(mon.next_probe_at(interval), lock_at - clock.offset)
+        while _local_ms() < nxt_local:
+            time.sleep(min(0.2, max((nxt_local - _local_ms()) / 1000, 0)))
+        if clock.now() >= lock_at:
+            break
+        mon.probe()
+        if _TTY and time.time() - last_line > 0.5:
+            last_line = time.time()
+            print(f"\r{C['cyan']}{'[Monitor]':<12}{C['reset']} {mon.status_line(clock, midnight)}   ",
+                  end="", flush=True)
+    if _TTY:
+        print()
+    mon.close()
+    log("[Monitor]", mon.status_line(clock, midnight), "cyan")
+
+    # ── 3. lock the plan ──
+    med, p10, jit = mon.rtt_stats()
+    ntp = mon.ntp_best()
+    so = mon.server_offset_local()
+    srv_true = (so[0] - clock.offset, so[1]) if so else None  # server clock minus true time
+    mode = a.clock
+    if mode == "auto":
+        mode = "ntp" if ntp else ("server" if srv_true and srv_true[1] < 100 else "local")
+    if mode == "server" and not srv_true:
+        warn("Server clock not measured precisely enough, falling back to NTP/local")
+        mode = "ntp" if ntp else "local"
+    if mode == "local":
+        clock.offset = 0.0
+    target = midnight - srv_true[0] if mode == "server" else midnight  # true time of server 00:00
+    clock_unc = srv_true[1] if mode == "server" else (ntp[1] / 2 if ntp and mode == "ntp" else 50.0)
+    one_way = med / 2
+    unc = math.hypot(jit, clock_unc)
+    before = a.before if a.before is not None else max(15.0, 2 * unc)
+    after = a.after if a.after is not None else max(100.0, 50 + 4 * unc)
+    n = max(1, a.shots)
+    arrivals = [0.0] if n == 1 else [-before + (before + after) * i / (n - 1) for i in range(n)]
+    plan = [(target - one_way + arr + a.advance, ready[i % len(ready)], i + 1, arr)
+            for i, arr in enumerate(arrivals)]
+
+    info(f"Clock: {mode}" + (f", server clock {srv_true[0]:+.0f} ms ±{srv_true[1]:.0f} vs true time"
+                             if srv_true else "") +
+         f"; ping {med:.0f} ms ±{jit:.1f} -> one-way {one_way:.0f} ms; uncertainty ±{unc:.0f} ms")
+    info(f"Net: {n} shots, arrivals from {-before:+.0f} to {after:+.0f} ms around server 00:00:00")
+    for when, _, idx, arr in plan:
+        info(f"Shot {idx}: send {datetime.fromtimestamp(when / 1000, CST):%H:%M:%S}."
+             f"{int(when % 1000):03d} CST -> arrives {arr:+.0f} ms"
+             + (f" on CPU{cores[(idx - 1) % len(cores)]}" if cores else ""))
+
+    # ── 4. fire: one process per shot ──
     ctx = multiprocessing.get_context("fork")
     queue = ctx.Queue()
     workers = []
-    for i, (when, cookie, idx) in enumerate(plan):
+    for i, (when, cookie, idx, _) in enumerate(plan):
         core = cores[i % len(cores)] if cores else None
         p = ctx.Process(target=_shot_worker, args=(clock, ip, when, cookie, idx, core, queue), daemon=True)
         p.start()
         workers.append(p)
-    results: dict[int, tuple] = {}
-    deadline = time.time() + 40
-    while len(results) < len(workers) and time.time() < deadline:
+    _countdown(clock, plan[0][0], "Firing in")
+    recs: dict[int, dict] = {}
+    deadline = time.time() + 45
+    while len(recs) < len(workers) and time.time() < deadline:
         try:
-            idx, col, text = queue.get(timeout=1)
-            results[idx] = (col, text)
+            r = queue.get(timeout=1)
+            recs[r["shot"]] = r
         except Exception:
             pass
     for p in workers:
         p.join(1)
         if p.is_alive():
             p.terminate()
+
+    # ── 5. report + calibration log ──
     print()
-    for _, _, idx in plan:
-        col, text = results.get(idx, ("red", f"Shot {idx}: no result (timeout)"))
-        log("[Result]", text, col)
-    if any("APPROVED" in r[1] for r in results.values()):
+    for when, _, idx, arr in plan:
+        r = recs.get(idx, {"error": "no result (timeout)"})
+        where = (f"CPU{r['core']}" if r.get("core") is not None else "any CPU") + (", RT" if r.get("rt") else "")
+        if "error" in r:
+            log("[Result]", f"Shot {idx} (arr {arr:+.0f} ms): error {r['error']}", "red")
+            continue
+        col, text = describe_apply(r["response"])
+        est = r["sent"] + one_way - target
+        srv = f", server ts {r['ts']}" if r.get("ts") else ""
+        log("[Result]", f"Shot {idx}: {text} | arrived ~{est:+.0f} ms, drift {r['drift']:+.2f} ms, "
+                        f"rtt {r['rtt']:.0f} ms{srv}, {where}", col)
+        r["arrival_est"] = est
+    _write_warlog({
+        "when": datetime.now(CST).isoformat(), "test": a.test, "clock": mode, "target": target,
+        "midnight": midnight, "ntp": ntp, "server_offset": srv_true, "rtt_median": med, "rtt_p10": p10,
+        "jitter": jit, "one_way": one_way, "before": before, "after": after, "advance": a.advance,
+        "shots": [dict(recs.get(idx, {"shot": idx, "error": "timeout"}), planned_arrival=arr)
+                  for _, _, idx, arr in plan],
+    })
+    info(f"Run saved to {WARLOG} (see: xiaomi-ubl warlog)")
+    if any((r.get("response", {}).get("data") or {}).get("apply_result") == 1 for r in recs.values()):
         ok("Done. Next: bind the account on the phone (Developer options -> Mi Unlock status), "
            "wait the required hours, then run: xiaomi-ubl unlock")
+    return 0
+
+
+def cmd_warlog(a) -> int:
+    try:
+        with open(WARLOG) as f:
+            runs = [json.loads(line) for line in f if line.strip()]
+    except OSError:
+        info("No war log yet")
+        return 0
+    for run in runs[-a.last:]:
+        so = run.get("server_offset")
+        print(f"\n{C['bold']}{run['when'][:19]}{C['reset']}{' (test)' if run.get('test') else ''} "
+              f"clock={run['clock']} ping={run['rtt_median']:.0f}ms ±{run['jitter']:.1f} "
+              f"server={'%+.0fms' % so[0] if so else 'n/a'} net={-run['before']:+.0f}..{run['after']:+.0f}ms "
+              f"advance={run['advance']:+.0f}")
+        for s in run["shots"]:
+            if "error" in s:
+                print(f"   shot {s['shot']}: planned {s['planned_arrival']:+.0f} ms  error {s['error']}")
+                continue
+            col, text = describe_apply(s.get("response") or {})
+            print(f"   shot {s['shot']}: planned {s['planned_arrival']:+5.0f} ms  "
+                  f"arrived ~{s.get('arrival_est', 0):+5.0f} ms  ts={s.get('ts')}  "
+                  f"{C[col]}{text}{C['reset']}")
     return 0
 
 
@@ -1079,15 +1338,23 @@ def main() -> int:
     s.add_argument("--cookie", action="append",
                    help="raw Cookie header instead of saved login; repeat for several accounts")
     s.add_argument("--now", action="store_true", help="send one request right now")
-    s.add_argument("--test", action="store_true", help="dry rehearsal: fire 25 s from now")
-    s.add_argument("--shots", type=int, default=3, help="number of timed requests (default 3)")
-    s.add_argument("--window", type=float, default=120,
-                   help="spread shots ±N ms around the computed send time (default 120)")
+    s.add_argument("--test", action="store_true", help="rehearsal: the war is 60 s from now")
+    s.add_argument("--shots", type=int, default=4, help="number of shots in the net (default 4)")
+    s.add_argument("--before", type=float, help="net starts N ms before server 00:00 (default auto)")
+    s.add_argument("--after", type=float, help="net ends N ms after server 00:00 (default auto)")
     s.add_argument("--advance", type=float, default=0,
-                   help="shift all shots by N ms (negative = earlier)")
+                   help="shift the whole net by N ms (negative = earlier); calibrate with warlog")
+    s.add_argument("--clock", choices=["auto", "ntp", "server", "local"], default="auto",
+                   help="time reference: auto = NTP, else server Date clock, else local")
+    s.add_argument("--monitor", type=int, default=300,
+                   help="start monitoring ping/NTP/server clock N s before the war (default 300)")
     s.add_argument("--force", action="store_true", help="send even if status says not ready")
     s.add_argument("--no-pin", action="store_true", help="do not pin workers to performance cores")
     s.set_defaults(fn=cmd_apply)
+
+    s = sub.add_parser("warlog", help="show past war runs (for calibrating --advance)")
+    s.add_argument("--last", type=int, default=5, help="number of runs to show")
+    s.set_defaults(fn=cmd_warlog)
 
     s = sub.add_parser("info", help="read codename and token from fastboot")
     s.add_argument("--serial", help="fastboot serial if several devices")

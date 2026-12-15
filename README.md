@@ -29,8 +29,19 @@ xiaomi-ubl apply --test             # latihan: tembak 25 detik dari sekarang
 xiaomi-ubl apply                    # tunggu & tembak otomatis pada 00:00 CST (23:00 WIB)
 ```
 
-Jalankan `apply` beberapa menit sebelum 23:00 WIB. Script sinkron NTP, mengukur latensi 20 detik sebelumnya, lalu mengirim `--shots` request yang tersebar ±`--window` ms di sekitar waktu tiba 00:00:00.
-Opsi: `--shots 3`, `--window 120`, `--advance -30` (geser lebih awal 30 ms), `--now` (kirim sekali sekarang), `--cookie "new_bbs_serviceToken=...;deviceId=..."` (bisa diulang untuk beberapa akun).
+Jalankan `apply` kapan saja sebelum 23:00 WIB; script menunggu sendiri. Alurnya:
+
+1. **Monitor** (mulai `--monitor 300` detik sebelum war): terus-menerus
+   - *ping* ke server UBL lewat koneksi TLS yang sudah "hangat" (kondisi sama persis dengan saat shot), tiap 2 detik lalu tiap 1 detik di menit terakhir; dihitung median, tercepat, dan jitter;
+   - *NTP* tiap ~45 detik ke beberapa server, dipakai sampel dengan delay terkecil;
+   - *jam server Xiaomi* dari header HTTP `Date`. Resolusinya cuma 1 detik, jadi probe ditembakkan tepat di perkiraan pergantian detik server: tiap jawaban (detik lama / baru) memotong ketidakpastian jadi setengah (bisection) sampai presisi beberapa ms.
+2. **Kunci rencana** (6 detik sebelum war): dari data terakhir dihitung waktu kirim = 00:00 server − ping/2.
+3. **Jaring** (`--shots 4`): shot disebar dari sedikit sebelum 00:00 (`--before`) sampai sesudahnya (`--after`). Lebar jaring otomatis dari ketidakpastian (jitter ping + ketidakpastian jam): jaringan stabil → jaring rapat, jaringan goyang → jaring lebar. Lebih banyak di sisi sesudah 00:00, karena request yang tiba sebelum reset kuota terbuang.
+4. **Tembak**: tiap shot proses sendiri di core sendiri, koneksinya dibuka & dihangatkan 2,5 detik sebelumnya.
+5. **Log kalibrasi**: tiap run disimpan di `~/.config/xiaomi-ubl/war-log.jsonl` (rencana tiba, perkiraan tiba, `ts` server, hasil). Lihat dengan `xiaomi-ubl warlog`; dari beberapa malam bisa disimpulkan `--advance` yang paling pas.
+
+Referensi waktu `--clock`: `auto` (NTP, kalau UDP 123 diblokir pakai jam server), `ntp`, `server`, `local`.
+Opsi lain: `--test` (latihan, "tengah malam" 60 detik dari sekarang), `--now` (kirim sekali sekarang), `--cookie "new_bbs_serviceToken=...;deviceId=..."` (bisa diulang untuk beberapa akun).
 
 **Core pekerja (dari war-ubl, dibuat lebih presisi):**
 
@@ -40,8 +51,8 @@ Opsi: `--shots 3`, `--window 120`, `--advance -30` (geser lebih awal 30 ms), `--
 | Berserk (kunci ke big core) | Worker di-pin ke core dengan frekuensi tertinggi (`/sys/.../cpuinfo_max_freq`); CPU0 dibiarkan untuk sistem. `--no-pin` untuk mematikan. |
 | GC off saat spin-lock | `gc.disable()` di tiap worker selama menunggu & mengirim. |
 | TCP_NODELAY / TCP_QUICKACK / SO_PRIORITY | Sama, dipasang ulang setelah TLS handshake. |
-| Oracle / Chronobreak | Offset NTP + `perf_counter_ns` (monotonic, sama untuk semua proses). |
-| Volley | Shot disebar ±`--window` ms sekitar waktu kirim hasil ukur latensi. |
+| Oracle / Chronobreak | NTP dipantau terus + jam server dari header `Date`. |
+| Volley | Jaring shot `--before`/`--after` di sekitar 00:00 server, lebar otomatis dari jitter. |
 | Wake-lock Termux | Di Linux: jalankan dengan `systemd-inhibit xiaomi-ubl apply` agar laptop tidak sleep. |
 
 Jika dijalankan dengan `sudo`, worker memakai prioritas real-time (`SCHED_FIFO`); tanpa root cukup `nice`. Hasil tiap shot menampilkan drift (ms) dan CPU yang dipakai.
